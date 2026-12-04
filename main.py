@@ -16,8 +16,8 @@ import math
 import os
 import statistics
 
-INPUT_DIR = "/input"
-OUTPUT_DIR = "/output"
+INPUT_DIR = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+OUTPUT_DIR = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
 
 # OLS weights, in feature order:
 #   [1, log(level), trend, age/10, log(fav share), session/10, log(visits), drift]
