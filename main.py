@@ -1,106 +1,159 @@
-#!/usr/bin/env python3
-"""Undervisited Radar: rank eligible Roblox games likeliest to pass 100k visits
-in the next 30 days. Reads one snapshot from $MAKEFUN_INPUT_DIR, writes the
-ranked shortlist to $MAKEFUN_OUTPUT_DIR. Offline, deterministic, no network.
+"""Undervisited Radar — rank the Roblox games most likely to pass 100k visits.
 
-Method (fitted on the kit's 12 labelled practice snapshots, leave-one-case-out
-mean score 0.58, 9/12 pass at bar 0.4): per game, project log future-30d
-visits from recent level + trend + quality, rank by projected log future
-minus log visits still needed to reach 100k. Week kind comes from the
-platform drift of established games: drift < 0.89 means a no-breakout week,
-so the answer is the empty list (the only passing answer then).
+Method: an OLS forecaster fitted on the kit's 12 public practice snapshots.
+For each game it predicts the log of its 30-day visit gain from the shape of
+its recent daily visits, then ranks eligible games by predicted gain minus
+the log of the visits still needed to reach 100k. The week's overall drift,
+measured on the established games, decides how many names to return: in a
+week so weak that nothing is expected to break out, the answer is empty.
+
+Weights below were fitted in the recorded build session (see coefficients
+in the build log); they are constants here, not read from anywhere else.
+Pure standard library, deterministic, no network, no randomness.
 """
 import json
 import math
 import os
 import statistics
 
-DRIFT_EMPTY = 0.89
-DRIFT_QUIET = 0.985
-DRIFT_VIRAL = 1.10
-K_QUIET, K_NORMAL, K_VIRAL = 3, 6, 10
-AGE_MAX = 60
-# OLS fit of log(future 30d visits) on the 12 practice snapshots:
-# [const, log(level), slope, log(age), log(fav_share), sess/10, log(visits), drift]
-BETA = [2.861, 1.116, 7.289, 0.246, 0.197, 0.084, -0.244, 1.523]
+INPUT_DIR = "/input"
+OUTPUT_DIR = "/output"
+
+# OLS weights, in feature order:
+#   [1, log(level), trend, age/10, log(fav share), session/10, log(visits), drift]
+WEIGHTS = (
+    3.505950008251035,
+    0.9099750997974899,
+    6.830974427329876,
+    -0.007778338667871609,
+    0.15981335120260995,
+    0.056480145328711026,
+    -0.014786069194579575,
+    0.8732337981613689,
+)
+
+ELIGIBLE_VISITS = 25000
+BREAKOUT_VISITS = 100000
+MAX_AGE = 60
 
 
-def med(vals):
-    return statistics.median(vals) if vals else 0.0
+def recent_window(game):
+    """Daily counts since release (at most the 14 the snapshot carries)."""
+    daily = game.get("daily_visits") or []
+    age = game.get("days_since_release", 1)
+    take = min(age, len(daily))
+    if take <= 0:
+        return []
+    return daily[len(daily) - take:]
 
 
-def slope_of(seg):
-    """Robust daily log-growth rate over the days since release."""
-    if len(seg) >= 8:
-        a, b = med(seg[-8:-4]), med(seg[-4:])
-        if a > 0 and b > 0:
-            return math.log(b / a) / 4.0
-    n = len(seg)
-    if n < 2:
+def platform_drift(games):
+    """Median weekly growth ratio of the established games (visits >= 25000).
+
+    For each established game: last week's daily sum over the prior week's.
+    A value below 1 means the platform is drifting down.
+    """
+    ratios = []
+    for game in games:
+        if game.get("visits", 0) < ELIGIBLE_VISITS:
+            continue
+        daily = game.get("daily_visits") or []
+        first_week = sum(daily[:7])
+        if first_week > 0:
+            ratios.append(sum(daily[-7:]) / first_week)
+    if not ratios:
+        return 1.0
+    return statistics.median(ratios)
+
+
+def three_day_trend(window):
+    """Median 3-day log growth rate of the recent daily counts.
+
+    For each offset i, (log x[i+3] - log x[i]) / 3; the median over offsets
+    resists one-day spikes. Zero when the window is too short or flat.
+    """
+    if len(window) <= 3:
         return 0.0
-    xs = list(range(n))
-    ys = [math.log(max(v, 1)) for v in seg]
-    mx = sum(xs) / n
-    my = sum(ys) / n
-    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-    den = sum((x - mx) ** 2 for x in xs)
-    return num / den if den else 0.0
+    steps = []
+    for i in range(len(window) - 3):
+        before, after = window[i], window[i + 3]
+        if before > 0 and after > 0:
+            steps.append((math.log(after) - math.log(before)) / 3.0)
+    if not steps:
+        return 0.0
+    return statistics.median(steps)
 
 
-def rank_key(g, drift):
-    d = g["daily_visits"]
-    n = len(d)
-    age = g["days_since_release"]
-    nz = min(age, n) if age >= 1 else n
-    seg = d[n - nz:] if nz > 0 else d
-    level = med(seg[-5:])
-    slope = max(-0.02, min(0.12, slope_of(seg)))
-    fav = g["favorites"] / g["visits"] if g["visits"] else 0.05
-    x = [1.0, math.log(max(level, 1)), slope, math.log(max(age, 1)),
-         math.log(max(fav, 0.005)), g["avg_session_min"] / 10.0,
-         math.log(max(g["visits"], 1)), drift]
-    pred = sum(b * v for b, v in zip(BETA, x))
-    need = 100000 - g["visits"]
-    return pred - math.log(max(need, 1))
+def pick_count(drift):
+    """How many games to name, from the week's platform drift."""
+    if drift < 0.89:
+        return 0
+    if drift < 0.985:
+        return 3
+    if drift < 1.10:
+        return 6
+    return 10
+
+
+def forecast(game, drift):
+    """Predicted log 30-day gain for one game."""
+    window = recent_window(game)
+    level = statistics.median(window[-6:]) if window else 0.0
+    visits = game.get("visits", 0)
+    if visits > 0:
+        fav_share = game.get("favorites", 0) / visits
+    else:
+        fav_share = 0.05
+    age = max(game.get("days_since_release", 1), 1)
+    features = (
+        1.0,
+        math.log(max(level, 1.0)),
+        three_day_trend(window),
+        age / 10.0,
+        math.log(max(fav_share, 0.005)),
+        game.get("avg_session_min", 0.0) / 10.0,
+        math.log(max(visits, 1)),
+        drift,
+    )
+    return sum(w * x for w, x in zip(WEIGHTS, features))
+
+
+def rank_games(snapshot):
+    """Ranked list of game ids most likely to break out, at most 10."""
+    games = snapshot.get("games") or []
+    drift = platform_drift(games)
+    slots = pick_count(drift)
+    if slots == 0:
+        return []
+    scored = []
+    for game in games:
+        visits = game.get("visits", 0)
+        if visits >= ELIGIBLE_VISITS:
+            continue
+        if game.get("days_since_release", 1) > MAX_AGE:
+            continue
+        need = max(BREAKOUT_VISITS - visits, 1)
+        scored.append((forecast(game, drift) - math.log(need), game["id"]))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [game_id for _, game_id in scored[:slots]]
 
 
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    ins = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
-    if not ins:
+    names = sorted(
+        name for name in os.listdir(INPUT_DIR) if name.endswith(".in")
+    )
+    if not names:
         return
-    name = ins[0]
-    with open(os.path.join(in_dir, name), encoding="utf-8") as fh:
-        snap = json.load(fh)
-    games = snap["games"]
-
-    drifts = []
-    for g in games:
-        if g["visits"] >= 25000:
-            d = g["daily_visits"]
-            if len(d) >= 14 and sum(d[:7]) > 0:
-                drifts.append(sum(d[-7:]) / sum(d[:7]))
-    drift = statistics.median(drifts) if drifts else 1.0
-
-    if drift < DRIFT_EMPTY:
-        ranked = []
-    else:
-        k = K_QUIET if drift < DRIFT_QUIET else (K_NORMAL if drift < DRIFT_VIRAL else K_VIRAL)
-        scored = []
-        for g in games:
-            if g["visits"] >= 25000:
-                continue
-            if g["days_since_release"] > AGE_MAX:
-                continue
-            scored.append((rank_key(g, drift), g["id"]))
-        scored.sort(key=lambda t: -t[0])
-        ranked = [gid for _, gid in scored[:k]]
-
-    os.makedirs(out_dir, exist_ok=True)
-    stem = name[:-3] if name.endswith(".in") else name
-    with open(os.path.join(out_dir, stem + ".out"), "w", encoding="utf-8") as fh:
-        json.dump({"ranked": ranked}, fh)
+    case_id = names[0][:-3]
+    with open(os.path.join(INPUT_DIR, names[0]), "r", encoding="utf-8") as handle:
+        snapshot = json.load(handle)
+    picks = rank_games(snapshot)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    with open(
+        os.path.join(OUTPUT_DIR, case_id + ".out"), "w", encoding="utf-8"
+    ) as handle:
+        json.dump({"ranked": picks}, handle)
+        handle.write("\n")
 
 
 if __name__ == "__main__":
